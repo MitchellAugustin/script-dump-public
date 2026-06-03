@@ -1,0 +1,26 @@
+DCS_API_KEY='key' ./debian-function-search.sh libglapi-amber/usr/lib/x86_64-linux-gnu/libglapi.so.0.0.0
+from apt download libglapi-amber
+
+========================================
+ DOWNLOADING & ANALYZING COMPILED ABI 
+========================================
+
+>>> Processing Source Package: thunderbird
+
+>>> Processing Source Package: mozjs140
+
+>>> Processing Source Package: mozjs128
+
+>>> Processing Source Package: firefox-esr
+    [!] Could not resolve any installable binaries locally for firefox-esr.
+
+>>> Processing Source Package: firefox
+
+>>> Processing Source Package: nx-libs
+
+>>> Processing Source Package: mesa
+
+>>> Processing Source Package: libglvnd
+
+Cleaning up temporary workspace (/tmp/tmp.Lcox53jyMc)...
+
