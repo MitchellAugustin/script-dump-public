@@ -51,6 +51,9 @@
 #   PATCH_VERSION(8.4.13-0ubuntu0.26.04.2+agenticperfproposal) exact patched package and server version
 #     all/quick also require the matching stock revision (PATCH_VERSION without the +suffix).
 #     If needed, they install it from the configured Ubuntu archive before preparing the data.
+#   CONTROL_SNAPSHOT   optional Ubuntu archive snapshot for package swaps (not deps).
+#     For the default patch on Ubuntu 26.04, use CONTROL_SNAPSHOT=20261120T000000Z
+#     if the live archive has superseded stock .2. Keep this set for standalone install-distro too.
 #   CLIENT_CORES   taskset list for the sysbench client (empty = unpinned)
 #   SERVER_CPUS    systemd AllowedCPUs for mysqld, e.g. "5-8" (empty = leave the server unpinned)
 #   DRY_RUN(0)     print the apt commands instead of running them (use before letting it near a DUT)
@@ -76,6 +79,7 @@ export DEBIAN_FRONTEND=noninteractive
 PPA=${PPA:-mitchellaugustin/agentic-perf-analysis}
 PATCH_TOKEN=${PATCH_TOKEN:-agenticperfproposal}
 PATCH_VERSION=${PATCH_VERSION:-8.4.13-0ubuntu0.26.04.2+agenticperfproposal}
+CONTROL_SNAPSHOT=${CONTROL_SNAPSHOT:-}
 TABLES=${TABLES:-8}
 TABLE_SIZE=${TABLE_SIZE:-100000}
 STR_LEN=${STR_LEN:-60}
@@ -867,6 +871,21 @@ verify_arm() {  # $1 = ctl|pat
 }
 
 # ---------------------------------------------------------------- package swapping
+declare -a apt_snapshot_args=()
+if [ -n "$CONTROL_SNAPSHOT" ]; then
+  [[ "$CONTROL_SNAPSHOT" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] \
+    || die "CONTROL_SNAPSHOT must be a UTC snapshot ID (YYYYMMDDTHHMMSSZ)"
+  apt_snapshot_args=(-o "APT::Snapshot=$CONTROL_SNAPSHOT")
+fi
+
+update_swap_indexes() {
+  if [ -n "$CONTROL_SNAPSHOT" ]; then
+    log "using Ubuntu archive snapshot $CONTROL_SNAPSHOT for package swaps"
+  fi
+  sudo apt-get "${apt_snapshot_args[@]}" -o APT::Update::Error-Mode=any update \
+    || die "APT index refresh failed for the package swap"
+}
+
 installed_mysql_packages() {
   dpkg-query -W -f='${db:Status-Status} ${Package} ${Version}\n' \
     | awk '$1 == "installed" && $2 ~ /^(mysql|libmysqlclient|percona)/ {print $2"="$3}'
@@ -889,7 +908,7 @@ find_mysql_pins() {
   local available pkg published_version index server_pin=0
   local -A seen=()
   # Only pin packages published at this version; the snapshot can include unrelated MySQL packages.
-  available=$(LC_ALL=C apt-cache madison "$@") || die "cannot list available MySQL package versions"
+  available=$(LC_ALL=C apt-cache "${apt_snapshot_args[@]}" madison "$@") || die "cannot list available MySQL package versions"
   while IFS='|' read -r pkg published_version index; do
     pkg=${pkg//[[:space:]]/}
     published_version=${published_version//[[:space:]]/}
@@ -906,9 +925,10 @@ install_mysql_pins() {
   local label=$1; shift
   local options=(--allow-downgrades --allow-change-held-packages --no-remove)
   log "installing $label packages: $*"
-  sudo apt-get -s install "${options[@]}" "$@" || die "APT cannot resolve $label packages; leaving MySQL running"
+  sudo apt-get "${apt_snapshot_args[@]}" -s install "${options[@]}" "$@" \
+    || die "APT cannot resolve $label packages; leaving MySQL running"
   stop_server
-  if ! sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${options[@]}" \
+  if ! sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_snapshot_args[@]}" install -y "${options[@]}" \
       -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"; then
     die "installing $label packages failed; check APT output and the MySQL service"
   fi
@@ -922,7 +942,7 @@ install_patched() {
   [ "${#names[@]}" -gt 0 ] || die "control package list is empty: $CTL_NAMES"
   log "adding PPA $PPA"
   sudo add-apt-repository -y "ppa:$PPA" || die "add-apt-repository ppa:$PPA failed"
-  sudo apt-get update                   || die "apt-get update failed"
+  update_swap_indexes
   find_mysql_pins pins "$PATCH_VERSION" "${names[@]}" \
     || die "APT does not list a MySQL server package at '$PATCH_VERSION' after enabling ppa:$PPA; leaving MySQL running"
   install_mysql_pins patched "${pins[@]}"
@@ -936,7 +956,7 @@ install_distro() {
   mapfile -t pins < "$CTL_PINS" || die "cannot read control package pins $CTL_PINS"
   log "removing PPA $PPA and pinning back to the recorded distro versions"
   sudo add-apt-repository -y -r "ppa:$PPA" || log "warning: removing the PPA failed (continuing; the version pins still decide)"
-  sudo apt-get update                      || die "apt-get update failed"
+  update_swap_indexes
   install_mysql_pins control "${pins[@]}"
   snapshot_apt "after restoring distro packages (control arm)"
   verify_arm ctl
@@ -1279,9 +1299,13 @@ select_control_build() {
     if ppa_configured; then
       sudo add-apt-repository -y -r "ppa:$PPA" || die "cannot remove ppa:$PPA before selecting the stock build"
     fi
-    sudo apt-get update || die "apt-get update failed before selecting the stock build"
-    find_mysql_pins candidate_pins "$target" "${names[@]}" \
-      || die "configured APT archives do not offer stock MySQL '$target'; use an Ubuntu archive snapshot with that build or a patch rebuilt for '$ver'. No benchmark was run."
+    update_swap_indexes
+    if ! find_mysql_pins candidate_pins "$target" "${names[@]}"; then
+      if [ -z "$CONTROL_SNAPSHOT" ] && [ "$target" = 8.4.13-0ubuntu0.26.04.2 ]; then
+        die "live APT archives do not offer stock MySQL '$target'; rerun with CONTROL_SNAPSHOT=20261120T000000Z and the same STAMP. No benchmark was run."
+      fi
+      die "configured APT archives do not offer stock MySQL '$target'; use an Ubuntu archive snapshot with that build or a patch rebuilt for '$ver'. No benchmark was run."
+    fi
     install_mysql_pins "matching stock" "${candidate_pins[@]}"
     ver=$(running_version)
     [ "$ver" = "$target" ] || die "expected stock MySQL '$target' after install, but running server reports '$ver'"
