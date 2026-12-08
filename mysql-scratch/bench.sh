@@ -40,6 +40,7 @@
 #   ./dut_ab.sh run ctl|pat    measure one arm only (resumes after Ctrl-C; pairs with STAMP)
 #   ./dut_ab.sh analyze        re-render reports from stored raw data (no server needed)
 #   ./dut_ab.sh deps           install/verify the dependencies only (sysbench, mysql-server, ...)
+#   ./dut_ab.sh mysql-check    check the local MySQL login without starting the service or changing data
 #   ./dut_ab.sh status         what has been measured so far
 #   ./dut_ab.sh selftest       validate the analyzer against synthetic data (no MySQL needed)
 #   ./dut_ab.sh clean          drop the test database and remove the config drop-ins
@@ -112,27 +113,44 @@ SB_PASS=${MYSQL_BENCH_PASS-}
 SB_SOCKET=${MYSQL_BENCH_SOCKET:-}
 MYSQL_BIN=${MYSQL_BIN:-mysql}
 MYSQLD_BIN=${MYSQLD_BIN:-mysqld}
+ADMIN_WAY=root
+ADMIN_READY=0
 
 mysql_cli() {
-  local args=(-N -B)
+  local args=(-N -B --protocol=SOCKET --host=localhost --connect-timeout=3)
   [ -n "$SB_SOCKET" ] && args+=(--socket="$SB_SOCKET")
   case "$ADMIN_WAY" in
     debian)
       # Debian/Ubuntu ship a maintenance account with full privileges; its options (user, password,
       # socket) live in a root-readable file the client can read directly.
-      sudo "$MYSQL_BIN" --defaults-file=/etc/mysql/debian.cnf "${args[@]}" "$@" ;;
+      sudo "$MYSQL_BIN" --defaults-file=/etc/mysql/debian.cnf --no-login-paths "${args[@]}" "$@" ;;
     *)
       [ -n "$SB_PASS" ] && args+=(-p"$SB_PASS")
-      sudo "$MYSQL_BIN" -u "$SB_USER" "${args[@]}" "$@" ;;
+      sudo "$MYSQL_BIN" --no-login-paths -u "$SB_USER" "${args[@]}" "$@" ;;
   esac
 }
-server_up()    { mysql_cli -e "SELECT 1" >/dev/null 2>&1; }
-start_server() { sudo systemctl start mysql 2>/dev/null || sudo systemctl start mysqld 2>/dev/null || true; }
+mysql_unit() {
+  if [ "$(sudo systemctl show -p LoadState --value mysql.service)" = not-found ]; then
+    echo mysqld.service
+  else
+    echo mysql.service
+  fi
+}
+
+service_error() {
+  sudo journalctl -u "$1" -n 20 --no-pager >&2
+  die "could not $2 $1; check the journal above and verify the full mysql-server package is installed"
+}
+
 stop_server()  { sudo systemctl stop  mysql 2>/dev/null || sudo systemctl stop  mysqld 2>/dev/null || true; }
 restart_server() {
-  sudo systemctl restart mysql 2>/dev/null || sudo systemctl restart mysqld 2>/dev/null || true
-  local i; for i in $(seq 1 90); do server_up && break; sleep 1; done
-  server_up || die "server did not come back after restart -- try: journalctl -u mysql -n 50"
+  local unit; unit=$(mysql_unit)
+  sudo systemctl restart "$unit" || service_error "$unit" restart
+  if [ "$ADMIN_READY" = 1 ]; then
+    wait_for_mysql 60 || die "MySQL did not accept the previously working login after restart: $MYSQL_ERROR"
+  else
+    ensure_admin_auth check
+  fi
 }
 
 # Version of the RUNNING server. Not of the binary on disk: those two disagree more often than you
@@ -529,7 +547,6 @@ install_deps() {
         preseed_mysql_debconf
         apt_install mysql-server mysql-client \
           || apt_install mysql-server-8.4 mysql-client-8.4 \
-          || apt_install mysql-server-core-8.4 mysql-client-core-8.4 \
           || die "cannot install mysql-server/mysql-client. Install it manually -- NOT mariadb, the patch is MySQL-specific." ;;
       *)
         die "internal: no install rule for capability '$c'" ;;
@@ -557,52 +574,108 @@ install_deps() {
 # user -- so sysbench has to run under sudo too, or it is rejected in a way that looks identical to an
 # unhealthy server. If root is not usable (someone set a password), fall back to the Debian maintenance
 # account and create a dedicated client user for sysbench rather than failing.
-ADMIN_WAY=${ADMIN_WAY:-root}            # root | debian
-ADMIN_READY=0
 SB_BENCH_USER=${SB_BENCH_USER:-sb_bench}
 SB_CRED_FILE=$ENV_D/bench-creds.env
 
-wait_for_server() { local i; for ((i = 0; i < $1; i++)); do server_up && return 0; sleep 1; done; return 1; }
+probe_mysql() {
+  local socket errors
+  errors=$(mktemp) || die "cannot create temporary file for MySQL diagnostics"
+  if socket=$(mysql_cli -e 'SELECT @@socket' 2>"$errors"); then
+    rm -f "$errors"
+    if [[ "$socket" = /* && "$socket" != *$'\n'* ]]; then
+      SB_SOCKET=$socket
+      return 0
+    fi
+    MYSQL_ERROR="server reported an unexpected socket path: $socket"
+    return 1
+  fi
+  MYSQL_ERROR=$(<"$errors")
+  MYSQL_ERROR=${MYSQL_ERROR:-MySQL client exited without an error message}
+  rm -f "$errors"
+  return 1
+}
+
+wait_for_mysql() {
+  local i
+  for ((i = 0; i < $1; i++)); do
+    probe_mysql && return 0
+    case "$MYSQL_ERROR" in *'ERROR 2002 '*|*'ERROR 2013 '*) ;; *) return 1 ;; esac
+    [ "$((i + 1))" -eq "$1" ] || sleep 1
+  done
+  return 1
+}
 
 ensure_bench_user() {  # called only when the root-over-socket path is unavailable
+  local pw saved=0
   if [ -f "$SB_CRED_FILE" ]; then
-    # shellcheck disable=SC1090
-    . "$SB_CRED_FILE"
-    log "reusing sysbench client credentials from $SB_CRED_FILE (user '$SB_USER')"
-    return 0
+    saved=1
+    {
+      IFS= read -r SB_USER && IFS= read -r SB_PASS
+    } < "$SB_CRED_FILE" || die "cannot read sysbench credentials from $SB_CRED_FILE"
+    SB_USER=${SB_USER#SB_USER=}
+    SB_PASS=${SB_PASS#SB_PASS=}
+    [[ "$SB_USER" =~ ^[A-Za-z0-9_]{1,32}$ && "$SB_PASS" =~ ^[A-Za-z0-9]{24}$ ]] \
+      || die "invalid sysbench credentials in $SB_CRED_FILE"
+    ( ADMIN_WAY=root; mysql_cli -e 'SELECT 1' >/dev/null ) \
+      || die "saved sysbench login failed; use a fresh STAMP and an unused SB_BENCH_USER or provide MYSQL_BENCH_USER / MYSQL_BENCH_PASS"
+  else
+    [[ "$SB_BENCH_USER" =~ ^[A-Za-z0-9_]{1,32}$ ]] || die "invalid SB_BENCH_USER"
+    pw=$(python3 -c 'import secrets, string; print("".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(24)))') \
+      || die "cannot generate the sysbench password"
+    mysql_cli -e "CREATE USER '$SB_BENCH_USER'@'localhost' IDENTIFIED BY '$pw'" \
+      || die "cannot create '$SB_BENCH_USER'; choose an unused SB_BENCH_USER or provide working credentials"
+    ( umask 077; set -C; printf 'SB_USER=%s\nSB_PASS=%s\n' "$SB_BENCH_USER" "$pw" > "$SB_CRED_FILE" ) \
+      || die "cannot save credentials to $SB_CRED_FILE"
+    SB_USER=$SB_BENCH_USER SB_PASS=$pw
   fi
-  local pw; pw=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)
-  mysql_cli -e "CREATE USER IF NOT EXISTS '$SB_BENCH_USER'@'localhost' IDENTIFIED BY '$pw'" >/dev/null 2>&1 \
-    || die "created no client user: grant SELECT/INSERT/CREATE/DROP on $SBDB.* to a user and export MYSQL_BENCH_USER / MYSQL_BENCH_PASS"
-  mysql_cli -e "GRANT ALL PRIVILEGES ON \`$SBDB\`.* TO '$SB_BENCH_USER'@'localhost'" >/dev/null 2>&1 || true
-  mysql_cli -e "GRANT RELOAD, PROCESS ON *.* TO '$SB_BENCH_USER'@'localhost'" >/dev/null 2>&1 || true
-  mysql_cli -e "FLUSH PRIVILEGES" >/dev/null 2>&1 || true
-  ( umask 077; printf 'SB_USER=%s\nSB_PASS=%s\n' "$SB_BENCH_USER" "$pw" > "$SB_CRED_FILE" )
-  chmod 600 "$SB_CRED_FILE" 2>/dev/null || true
-  # shellcheck disable=SC1090
-  . "$SB_CRED_FILE"
-  log "created MySQL user '$SB_BENCH_USER' for sysbench; credentials in $SB_CRED_FILE (mode 600, per run)"
+  mysql_cli -e "GRANT ALL PRIVILEGES ON \`$SBDB\`.* TO '$SB_USER'@'localhost'" \
+    || die "cannot grant benchmark privileges on $SBDB to '$SB_USER'"
+  if [ "$saved" = 1 ]; then
+    log "reusing sysbench client credentials from $SB_CRED_FILE (user '$SB_USER')"
+  else
+    log "created MySQL user '$SB_USER' for sysbench; credentials in $SB_CRED_FILE (mode 600, per run)"
+  fi
 }
 
 ensure_admin_auth() {
   [ "$ADMIN_READY" = 1 ] && return 0
-  server_up || { log "server not answering; asking systemd to start it"; start_server; }
-  ADMIN_WAY=root
-  if wait_for_server 10; then
-    ADMIN_READY=1; log "admin path: '$SB_USER' over the unix socket as OS-root"; return 0
+  local unit login_error
+  if probe_mysql; then
+    ADMIN_READY=1
+    log "admin path: '$SB_USER' via $SB_SOCKET"
+    return 0
   fi
-  if [ -r /etc/mysql/debian.cnf ]; then
-    ADMIN_WAY=debian
-    if wait_for_server 3; then
-      ADMIN_READY=1
-      log "admin path: /etc/mysql/debian.cnf ('$SB_USER' over the socket was refused)"
-      ensure_bench_user; return 0
+  if [ "${1:-start}" = start ] && [[ "$MYSQL_ERROR" == *'ERROR 2002 '* ]]; then
+    unit=$(mysql_unit)
+    if ! sudo systemctl is-active --quiet "$unit"; then
+      log "local socket not answering; starting $unit"
+      sudo systemctl start "$unit" || service_error "$unit" start
+      if wait_for_mysql 60; then
+        ADMIN_READY=1
+        log "admin path: '$SB_USER' via $SB_SOCKET"
+        return 0
+      fi
     fi
   fi
-  ADMIN_WAY=root
-  die "cannot reach the server. Check: sudo $MYSQL_BIN -u ${MYSQL_BENCH_USER:-root} -e 'SELECT 1'." \
-      "If root has a password, export MYSQL_BENCH_USER / MYSQL_BENCH_PASS (sysbench uses the same identity)" \
-      "and MYSQL_BENCH_SOCKET if it is not the default."
+  login_error=$MYSQL_ERROR
+  if [ -z "${MYSQL_BENCH_USER:-}${MYSQL_BENCH_PASS:-}" ] && sudo test -r /etc/mysql/debian.cnf; then
+    ADMIN_WAY=debian
+    if probe_mysql; then
+      ADMIN_READY=1
+      log "admin path: /etc/mysql/debian.cnf via $SB_SOCKET"
+      return 0
+    fi
+    log "/etc/mysql/debian.cnf login failed: $MYSQL_ERROR"
+    ADMIN_WAY=root
+  fi
+  log "local MySQL login as '$SB_USER' failed: $login_error"
+  case "$login_error" in
+    *'ERROR 1045 '*|*'ERROR 1698 '*)
+      die "the server rejected the login; set MYSQL_BENCH_USER and MYSQL_BENCH_PASS to working local credentials" ;;
+    *'ERROR 2002 '*)
+      die "cannot open the local MySQL socket; check systemctl status mysql and set MYSQL_BENCH_SOCKET to the actual socket path" ;;
+    *) die "local MySQL connection check failed; see the client error above" ;;
+  esac
 }
 
 preflight() {
@@ -610,6 +683,7 @@ preflight() {
   require_sudo
   install_deps        # a bare DUT gets sysbench, mysql-server/client, python3, software-properties-common
   ensure_admin_auth   # starts the service if the install left it stopped; falls back to debian.cnf
+  if [ "$ADMIN_WAY" = debian ]; then ensure_bench_user; fi
 
   # A PPA left configured by an earlier run would silently make the "control" arm the patched build.
   # verify_arm refuses that later, but say it here -- before two hours of measurement, not after.
@@ -701,7 +775,7 @@ prepare_data() {
   else
     log "preparing dataset: $TABLES tables x $TABLE_SIZE rows, str_len=$STR_LEN, shape=$SHAPE"
     mysql_cli -e "CREATE DATABASE IF NOT EXISTS \`$SBDB\`" || die "cannot create database $SBDB"
-    sudo sysbench "$LUA" --mysql-user="$SB_USER" ${SB_PASS:+--mysql-password=$SB_PASS} ${SB_SOCKET:+--mysql-socket=$SB_SOCKET} \
+    sudo sysbench "$LUA" --mysql-host=localhost --mysql-user="$SB_USER" ${SB_PASS:+--mysql-password="$SB_PASS"} --mysql-socket="$SB_SOCKET" \
         --mysql-db="$SBDB" --tables="$TABLES" --table-size="$TABLE_SIZE" --str_len="$STR_LEN" \
         --data_shape="$SHAPE" prepare > "$RESULTS_DIR/prepare-$SHAPE.log" 2>&1 \
         || die "prepare failed -- see $RESULTS_DIR/prepare-$SHAPE.log"
@@ -725,7 +799,7 @@ sb_run() {  # $1=arm  $2=workload  $3=round-or-'warm'  $4=seconds
   local dir=$RAW/$SHAPE/$arm out
   mkdir -p "$dir"; out=$dir/$w.$r.txt
   # shellcheck disable=SC2046
-  $(client_prefix) sysbench "$LUA" --mysql-user="$SB_USER" ${SB_PASS:+--mysql-password=$SB_PASS} ${SB_SOCKET:+--mysql-socket=$SB_SOCKET} \
+  $(client_prefix) sysbench "$LUA" --mysql-host=localhost --mysql-user="$SB_USER" ${SB_PASS:+--mysql-password="$SB_PASS"} --mysql-socket="$SB_SOCKET" \
       --mysql-db="$SBDB" --tables="$TABLES" --table-size="$TABLE_SIZE" --str_len="$STR_LEN" \
       --data_shape="$SHAPE" --workload="$w" --threads="$THREADS" --time="$t" run > "$out" 2>&1
   local rc=$?
@@ -1100,17 +1174,14 @@ status() {
 }
 
 clean_all() {
-  write_lua
-  sudo sysbench "$LUA" --mysql-user="$SB_USER" ${SB_PASS:+--mysql-password=$SB_PASS} ${SB_SOCKET:+--mysql-socket=$SB_SOCKET} \
-      --mysql-db="$SBDB" --tables="$TABLES" --table-size="$TABLE_SIZE" --str_len="$STR_LEN" drop >/dev/null 2>&1
-  mysql_cli -e "DROP DATABASE IF EXISTS \`$SBDB\`" || true
+  ensure_admin_auth check
+  mysql_cli -e "DROP DATABASE IF EXISTS \`$SBDB\`" || die "could not drop database $SBDB"
   # undo the client user this script may have created in the debian.cnf fallback path
   if [ -f "$SB_CRED_FILE" ]; then
     local bu; bu=$(awk -F= '$1=="SB_USER"{print $2}' "$SB_CRED_FILE" 2>/dev/null)
-    ensure_admin_auth
     if [ -n "$bu" ]; then
-      mysql_cli -e "DROP USER IF EXISTS '$bu'@'localhost'" >/dev/null 2>&1 \
-        || log "warning: could not drop user '$bu' -- do it manually"
+      [[ "$bu" =~ ^[A-Za-z0-9_]{1,32}$ ]] || die "invalid sysbench username in $SB_CRED_FILE"
+      mysql_cli -e "DROP USER IF EXISTS '$bu'@'localhost'" || die "could not drop user '$bu'"
       log "dropped sysbench user '$bu'"
     fi
     rm -f "$SB_CRED_FILE"
@@ -1244,9 +1315,11 @@ case "${1:-}" in
   analyze)  shift; analyze "${1:-${SHAPE:-random}}" "${2:-ctl}" "${3:-pat}" "${4:-ab}" ;;
   probe)    do_probe ;;
   deps)     require_sudo; install_deps; log "installed packages relevant to this benchmark:"; report_pkgs ;;
+  mysql-check) require_sudo; ensure_admin_auth check ;;
   status)   status ;;
   selftest) selftest ;;
   clean)    require_sudo; clean_all ;;
   *)        echo "unknown subcommand: '$1'" >&2; do_usage >&2; exit 64 ;;
 esac
+
 
