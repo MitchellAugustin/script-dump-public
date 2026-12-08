@@ -2,7 +2,7 @@
 # dut_ab.sh -- measure the mysql-8.4 SVE2 utf8mb4_0900_ai_ci patch on a DUT: distro package vs PPA.
 #
 #   control = Ubuntu's mysql-server                        banner: ...-0ubuntu0.26.04.2
-#   patched = ppa:mitchellaugustin/agentic-perf-analysis   banner: ...+agenticperfproposal
+#   patched = ppa:mitchellaugustin/agentic-perf-analysis   version: 8.4.13-0ubuntu0.26.04.2+agenticperfproposal
 #
 # Self-contained: the sysbench workload (sb_strcoll.lua) is embedded below and written into the
 # results directory at run time, so every result set carries the exact harness that produced it.
@@ -48,6 +48,7 @@
 # Tunables (environment):
 #   REPEATS(10) RUNTIME(15) THREADS(4) TABLES(8) TABLE_SIZE(100000) STR_LEN(60)
 #   WORKLOADS  SHAPE(random|collide)  BUFFER_POOL(1G)  PPA  DO_ABA(0)  RESULTS_DIR  STAMP
+#   PATCH_VERSION(8.4.13-0ubuntu0.26.04.2+agenticperfproposal) exact patched package and server version
 #   CLIENT_CORES   taskset list for the sysbench client (empty = unpinned)
 #   SERVER_CPUS    systemd AllowedCPUs for mysqld, e.g. "5-8" (empty = leave the server unpinned)
 #   DRY_RUN(0)     print the apt commands instead of running them (use before letting it near a DUT)
@@ -72,6 +73,7 @@ export DEBIAN_FRONTEND=noninteractive
 # ---------------------------------------------------------------- tunables
 PPA=${PPA:-mitchellaugustin/agentic-perf-analysis}
 PATCH_TOKEN=${PATCH_TOKEN:-agenticperfproposal}
+PATCH_VERSION=${PATCH_VERSION:-8.4.13-0ubuntu0.26.04.2+agenticperfproposal}
 TABLES=${TABLES:-8}
 TABLE_SIZE=${TABLE_SIZE:-100000}
 STR_LEN=${STR_LEN:-60}
@@ -849,10 +851,10 @@ verify_arm() {  # $1 = ctl|pat
   echo "$ver" > "$ENV_D/version-$want-$SHAPE.txt"
   log "$want: RUNNING server = $ver | patch symbol in installed binary = $sym"
   if [ "$want" = pat ]; then
-    case "$ver" in *"$PATCH_TOKEN"*) : ;; *) die "expected the patched banner to contain '$PATCH_TOKEN'. It is '$ver': the PPA did not take effect. Do NOT record these numbers.";; esac
+    [ "$ver" = "$PATCH_VERSION" ] || die "expected patched server version '$PATCH_VERSION', but running server reports '$ver'"
     [ "$sym" = yes ] || die "banner claims patched but the binary has no my_strnncoll_uca900_ascii_fast -- the build did not include the patch"
   else
-    case "$ver" in *"$PATCH_TOKEN"*) die "control arm still reports '$PATCH_TOKEN' -- the downgrade did not take effect";; esac
+    case "$ver" in "$PATCH_VERSION"|*"$PATCH_TOKEN"*) die "control arm still reports patched version '$ver' -- the downgrade did not take effect";; esac
     [ "$sym" = no ] || log "NOTE: the control binary unexpectedly contains the patch symbol -- is a PPA package still installed?"
   fi
   norm=$(norm_version "$ver"); other=pat; [ "$want" = pat ] && other=ctl
@@ -865,6 +867,7 @@ verify_arm() {  # $1 = ctl|pat
 # ---------------------------------------------------------------- package swapping
 capture_ctl_packages() {
   [ -s "$CTL_NAMES" ] && return 0
+  ensure_dirs || die "cannot create results directory $ENV_D"
   dpkg-query -W -f='${Package} ${Version}\n' 2>/dev/null | awk '$1 ~ /^(mysql|libmysqlclient|percona)/ {print $1}' > "$CTL_NAMES"
   dpkg-query -W -f='${Package}=${Version}\n' 2>/dev/null | awk '$1 ~ /^(mysql|libmysqlclient|percona)/ {print $1"="$2}' > "$CTL_PINS"
   [ -s "$CTL_NAMES" ] || die "no mysql-* packages found -- install mysql-server first"
@@ -872,12 +875,30 @@ capture_ctl_packages() {
 }
 
 install_patched() {
+  local names=() pins=() available pkg published_version index server_pin=0
+  local -A seen=()
+  mapfile -t names < "$CTL_NAMES" || die "cannot read control package list $CTL_NAMES"
+  [ "${#names[@]}" -gt 0 ] || die "control package list is empty: $CTL_NAMES"
   log "adding PPA $PPA"
   sudo add-apt-repository -y "ppa:$PPA" || die "add-apt-repository ppa:$PPA failed"
   sudo apt-get update                   || die "apt-get update failed"
+
+  # Only pin packages published at this version; the snapshot can include unrelated MySQL packages.
+  available=$(LC_ALL=C apt-cache madison "${names[@]}") || die "cannot list available MySQL package versions"
+  while IFS='|' read -r pkg published_version index; do
+    pkg=${pkg//[[:space:]]/}
+    published_version=${published_version//[[:space:]]/}
+    [[ -n "$pkg" && "$published_version" = "$PATCH_VERSION" && "$index" = *' Packages' ]] || continue
+    [[ -z "${seen[$pkg]:-}" ]] || continue
+    seen[$pkg]=1
+    case "$pkg" in mysql-server|mysql-server-[0-9]*|mysql-server-core-*) server_pin=1 ;; esac
+    pins+=("$pkg=$PATCH_VERSION")
+  done <<< "$available"
+  [ "$server_pin" = 1 ] || die "APT does not list a MySQL server package at '$PATCH_VERSION' after enabling ppa:$PPA; leaving MySQL running"
+  log "installing exact patched packages: ${pins[*]}"
   stop_server
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades --allow-change-held-packages \
-      -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold $(tr '\n' ' ' < "$CTL_NAMES") \
+      -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "${pins[@]}" \
       || die "installing the PPA packages failed"
   apply_server_cpus
   restart_server
@@ -1206,13 +1227,13 @@ est_minutes() {
 # interrupted run can therefore be resumed with the same STAMP instead of being thrown away.
 ensure_ctl() {
   case "$(running_version)" in
-    *"$PATCH_TOKEN"*) log "control wanted but the patched build is installed -- downgrading"; install_distro ;;
+    "$PATCH_VERSION"|*"$PATCH_TOKEN"*) log "control wanted but the patched build is installed -- restoring distro packages"; install_distro ;;
   esac
   verify_arm ctl
 }
 ensure_pat() {
   case "$(running_version)" in
-    *"$PATCH_TOKEN"*) log "patched build already installed"; verify_arm pat ;;
+    "$PATCH_VERSION") log "requested patched build already installed"; verify_arm pat ;;
     *)                install_patched ;;
   esac
 }
@@ -1224,7 +1245,7 @@ ensure_pat() {
 do_usage() { awk 'NR==1{next} /^set -uo/{exit} {print}' "$0"; }
 
 do_all() {
-  local t0; t0=$(date +%s)
+  local t0 control_version; t0=$(date +%s)
   local shapes=( "$SHAPE" ); [ "$SHAPE" = both ] && shapes=(random collide)
   log "this run WILL MODIFY THE SYSTEM: apt installs any missing dependencies, then ppa:$PPA is added,"
   log "upgraded, and finally removed again; the mysql service is restarted several times. Ctrl-C is safe."
@@ -1239,6 +1260,9 @@ do_all() {
     prepare_data
     log "=== shape=$SHAPE : control arm (distro package) ==="
     ensure_ctl
+    control_version=$(<"$ENV_D/version-ctl-$SHAPE.txt")
+    [ "$(norm_version "$control_version")" = "$(norm_version "$PATCH_VERSION")" ] \
+      || die "control version '$control_version' does not match the base of '$PATCH_VERSION'; use a matching distro build for this A/B"
     run_arm ctl
     log "=== shape=$SHAPE : installing the patched PPA ==="
     ensure_pat
