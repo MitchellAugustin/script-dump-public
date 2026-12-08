@@ -49,6 +49,8 @@
 #   REPEATS(10) RUNTIME(15) THREADS(4) TABLES(8) TABLE_SIZE(100000) STR_LEN(60)
 #   WORKLOADS  SHAPE(random|collide)  BUFFER_POOL(1G)  PPA  DO_ABA(0)  RESULTS_DIR  STAMP
 #   PATCH_VERSION(8.4.13-0ubuntu0.26.04.2+agenticperfproposal) exact patched package and server version
+#     all/quick also require the matching stock revision (PATCH_VERSION without the +suffix).
+#     If needed, they install it from the configured Ubuntu archive before preparing the data.
 #   CLIENT_CORES   taskset list for the sysbench client (empty = unpinned)
 #   SERVER_CPUS    systemd AllowedCPUs for mysqld, e.g. "5-8" (empty = leave the server unpinned)
 #   DRY_RUN(0)     print the apt commands instead of running them (use before letting it near a DUT)
@@ -865,58 +867,77 @@ verify_arm() {  # $1 = ctl|pat
 }
 
 # ---------------------------------------------------------------- package swapping
+installed_mysql_packages() {
+  dpkg-query -W -f='${db:Status-Status} ${Package} ${Version}\n' \
+    | awk '$1 == "installed" && $2 ~ /^(mysql|libmysqlclient|percona)/ {print $2"="$3}'
+}
+
 capture_ctl_packages() {
-  [ -s "$CTL_NAMES" ] && return 0
+  [ "${1:-}" != refresh ] && [ -s "$CTL_NAMES" ] && [ -s "$CTL_PINS" ] && return 0
+  local installed
   ensure_dirs || die "cannot create results directory $ENV_D"
-  dpkg-query -W -f='${Package} ${Version}\n' 2>/dev/null | awk '$1 ~ /^(mysql|libmysqlclient|percona)/ {print $1}' > "$CTL_NAMES"
-  dpkg-query -W -f='${Package}=${Version}\n' 2>/dev/null | awk '$1 ~ /^(mysql|libmysqlclient|percona)/ {print $1"="$2}' > "$CTL_PINS"
-  [ -s "$CTL_NAMES" ] || die "no mysql-* packages found -- install mysql-server first"
+  installed=$(installed_mysql_packages) || die "cannot read installed MySQL packages"
+  [ -n "$installed" ] || die "no mysql-* packages found -- install mysql-server first"
+  printf '%s\n' "$installed" > "$CTL_PINS" || die "cannot save control package pins"
+  cut -d= -f1 "$CTL_PINS" > "$CTL_NAMES" || die "cannot save control package names"
   log "recorded distro package set: $(tr '\n' ' ' < "$CTL_NAMES")"
 }
 
-install_patched() {
-  local names=() pins=() available pkg published_version index server_pin=0
+find_mysql_pins() {
+  local -n result=$1
+  local version=$2; shift 2
+  local available pkg published_version index server_pin=0
   local -A seen=()
+  # Only pin packages published at this version; the snapshot can include unrelated MySQL packages.
+  available=$(LC_ALL=C apt-cache madison "$@") || die "cannot list available MySQL package versions"
+  while IFS='|' read -r pkg published_version index; do
+    pkg=${pkg//[[:space:]]/}
+    published_version=${published_version//[[:space:]]/}
+    [[ -n "$pkg" && "$published_version" = "$version" && "$index" = *' Packages' ]] || continue
+    [[ -z "${seen[$pkg]:-}" ]] || continue
+    seen[$pkg]=1
+    case "$pkg" in mysql-server|mysql-server-[0-9]*|mysql-server-core|mysql-server-core-*) server_pin=1 ;; esac
+    result+=("$pkg=$version")
+  done <<< "$available"
+  [ "$server_pin" = 1 ]
+}
+
+install_mysql_pins() {
+  local label=$1; shift
+  local options=(--allow-downgrades --allow-change-held-packages --no-remove)
+  log "installing $label packages: $*"
+  sudo apt-get -s install "${options[@]}" "$@" || die "APT cannot resolve $label packages; leaving MySQL running"
+  stop_server
+  if ! sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${options[@]}" \
+      -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"; then
+    die "installing $label packages failed; check APT output and the MySQL service"
+  fi
+  apply_server_cpus
+  restart_server
+}
+
+install_patched() {
+  local names=() pins=()
   mapfile -t names < "$CTL_NAMES" || die "cannot read control package list $CTL_NAMES"
   [ "${#names[@]}" -gt 0 ] || die "control package list is empty: $CTL_NAMES"
   log "adding PPA $PPA"
   sudo add-apt-repository -y "ppa:$PPA" || die "add-apt-repository ppa:$PPA failed"
   sudo apt-get update                   || die "apt-get update failed"
-
-  # Only pin packages published at this version; the snapshot can include unrelated MySQL packages.
-  available=$(LC_ALL=C apt-cache madison "${names[@]}") || die "cannot list available MySQL package versions"
-  while IFS='|' read -r pkg published_version index; do
-    pkg=${pkg//[[:space:]]/}
-    published_version=${published_version//[[:space:]]/}
-    [[ -n "$pkg" && "$published_version" = "$PATCH_VERSION" && "$index" = *' Packages' ]] || continue
-    [[ -z "${seen[$pkg]:-}" ]] || continue
-    seen[$pkg]=1
-    case "$pkg" in mysql-server|mysql-server-[0-9]*|mysql-server-core-*) server_pin=1 ;; esac
-    pins+=("$pkg=$PATCH_VERSION")
-  done <<< "$available"
-  [ "$server_pin" = 1 ] || die "APT does not list a MySQL server package at '$PATCH_VERSION' after enabling ppa:$PPA; leaving MySQL running"
-  log "installing exact patched packages: ${pins[*]}"
-  stop_server
-  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades --allow-change-held-packages \
-      -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "${pins[@]}" \
-      || die "installing the PPA packages failed"
-  apply_server_cpus
-  restart_server
+  find_mysql_pins pins "$PATCH_VERSION" "${names[@]}" \
+    || die "APT does not list a MySQL server package at '$PATCH_VERSION' after enabling ppa:$PPA; leaving MySQL running"
+  install_mysql_pins patched "${pins[@]}"
   snapshot_apt "after installing ppa:$PPA (patched arm)"
   verify_arm pat
 }
 
 install_distro() {
   [ -s "$CTL_PINS" ] || die "no recorded control package set ($CTL_PINS) -- cannot downgrade safely"
+  local pins=()
+  mapfile -t pins < "$CTL_PINS" || die "cannot read control package pins $CTL_PINS"
   log "removing PPA $PPA and pinning back to the recorded distro versions"
   sudo add-apt-repository -y -r "ppa:$PPA" || log "warning: removing the PPA failed (continuing; the version pins still decide)"
   sudo apt-get update                      || die "apt-get update failed"
-  stop_server
-  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades --allow-change-held-packages \
-      -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold $(tr '\n' ' ' < "$CTL_PINS") \
-      || die "downgrade failed -- do NOT record these numbers"
-  apply_server_cpus
-  restart_server
+  install_mysql_pins control "${pins[@]}"
   snapshot_apt "after restoring distro packages (control arm)"
   verify_arm ctl
 }
@@ -1215,8 +1236,9 @@ clean_all() {
 
 # ---------------------------------------------------------------- drivers
 est_minutes() {
-  local nw; nw=$(echo "$WORKLOADS" | wc -w)
-  echo $(( ( nw * (REPEATS + 1) * RUNTIME * 2 + 300 ) / 60 ))
+  local nw=$1 arms=2
+  [ "$DO_ABA" = 1 ] && arms=3
+  echo $(( ( nw * (REPEATS * RUNTIME + 10) * arms + 59 ) / 60 ))
 }
 
 # ---------------------------------------------------------------- arm switching (idempotent)
@@ -1238,6 +1260,36 @@ ensure_pat() {
   esac
 }
 
+select_control_build() {
+  local target ver installed candidate_pins=() names=()
+  target=$(norm_version "$PATCH_VERSION")
+  ver=$(running_version)
+  [ -n "$ver" ] || die "cannot read the running MySQL version"
+  case "$ver" in
+    "$PATCH_VERSION"|*"$PATCH_TOKEN"*)
+      install_distro
+      ver=$(running_version)
+      ;;
+  esac
+  if [ "$ver" != "$target" ]; then
+    log "control is '$ver'; looking for matching stock version '$target'"
+    installed=$(installed_mysql_packages) || die "cannot read installed MySQL packages"
+    [ -n "$installed" ] || die "no installed MySQL packages found"
+    mapfile -t names < <(printf '%s\n' "$installed" | cut -d= -f1)
+    if ppa_configured; then
+      sudo add-apt-repository -y -r "ppa:$PPA" || die "cannot remove ppa:$PPA before selecting the stock build"
+    fi
+    sudo apt-get update || die "apt-get update failed before selecting the stock build"
+    find_mysql_pins candidate_pins "$target" "${names[@]}" \
+      || die "configured APT archives do not offer stock MySQL '$target'; use an Ubuntu archive snapshot with that build or a patch rebuilt for '$ver'. No benchmark was run."
+    install_mysql_pins "matching stock" "${candidate_pins[@]}"
+    ver=$(running_version)
+    [ "$ver" = "$target" ] || die "expected stock MySQL '$target' after install, but running server reports '$ver'"
+    snapshot_apt "after selecting stock MySQL $target for control"
+  fi
+  capture_ctl_packages refresh
+}
+
 # ---------------------------------------------------------------- drivers
 # A bare invocation must NOT start measuring: `${1:-all}` once made `./dut_ab.sh` with no argument run
 # the 2.5-hour benchmark, which installed packages and restarted mysql on a box that was only meant to
@@ -1245,24 +1297,22 @@ ensure_pat() {
 do_usage() { awk 'NR==1{next} /^set -uo/{exit} {print}' "$0"; }
 
 do_all() {
-  local t0 control_version; t0=$(date +%s)
+  local t0 nw; t0=$(date +%s)
   local shapes=( "$SHAPE" ); [ "$SHAPE" = both ] && shapes=(random collide)
-  log "this run WILL MODIFY THE SYSTEM: apt installs any missing dependencies, then ppa:$PPA is added,"
-  log "upgraded, and finally removed again; the mysql service is restarted several times. Ctrl-C is safe."
-  preflight; capture_ctl_packages
-  log "PLAN: ${#shapes[@]} shape(s) [${shapes[*]}] x $(echo "$FULL_WL" | wc -w) workloads x $REPEATS rounds x ${RUNTIME}s, both arms"
-  log "      roughly $(( $(est_minutes) * ${#shapes[@]} )) minutes of measurement, plus dataset preparation and the package swap(s)"
+  log "this run WILL MODIFY THE SYSTEM: apt installs missing dependencies and the matching stock MySQL build if needed,"
+  log "then swaps in packages from ppa:$PPA; the mysql service is restarted several times."
+  preflight; select_control_build
+  WORKLOADS=$FULL_WL
+  nw=$(wc -w <<< "$WORKLOADS")
+  log "PLAN: ${#shapes[@]} shape(s) [${shapes[*]}] x $nw workloads x $REPEATS rounds x ${RUNTIME}s per arm"
+  log "      roughly $(( $(est_minutes "$nw") * ${#shapes[@]} )) minutes for warm-ups and measurement, plus dataset preparation and package swaps"
   log "      Ctrl-C is safe: completed rounds are kept and the arm switch is re-derived from the running"
   log "      banner, so resume with the same STAMP=... and re-run '$0 all'."
 
   for SHAPE in "${shapes[@]}"; do
-    WORKLOADS=$FULL_WL
-    prepare_data
     log "=== shape=$SHAPE : control arm (distro package) ==="
     ensure_ctl
-    control_version=$(<"$ENV_D/version-ctl-$SHAPE.txt")
-    [ "$(norm_version "$control_version")" = "$(norm_version "$PATCH_VERSION")" ] \
-      || die "control version '$control_version' does not match the base of '$PATCH_VERSION'; use a matching distro build for this A/B"
+    prepare_data
     run_arm ctl
     log "=== shape=$SHAPE : installing the patched PPA ==="
     ensure_pat
